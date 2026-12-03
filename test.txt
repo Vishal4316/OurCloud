@@ -1,30 +1,26 @@
------------------------------------version 1------------------------------------
->> cd storage-node
-Terminal 1      >> npm run dev
-Terminal 2 
-    >>  node -e "require('fs').writeFileSync('test.bin', require('crypto').randomBytes(50*1024*1024))"
-    >> curl.exe -X PUT --data-binary "@test.bin" http://localhost:7001/pieces/aman-app/vid_1/chunk_1
-    >> curl.exe http://localhost:7001/pieces/aman-app/vid_1/chunk_1 -o back.bin
+------------------------------------Module 2------------------------------------
+*************************TEST 1*******************************
+>> cd ourcloud
+Terminal 1
+    >> cd storage-node
+    >> npm run dev
 
-    >> curl.exe -r 0-99 http://localhost:7001/pieces/aman-app/vid_1/chunk_1 -o part.bin
-    
-    ****************** Press Ctrl+C after 2 seconds **************
-    >> curl.exe -X PUT --limit-rate 2M --data-binary "@test.bin" http://localhost:7001/pieces/aman-app/vid_1/chunk_2
---------------------------------------------------------------------------------
------------------------------------version2-------------------------------------
->> cd storage-node
-Terminal 1      >> npm run dev
-Terminal2
-    >> curl http://localhost:7001/health
-    >> node -e "const c=require('crypto'),f=require('fs');console.log(c.createHash('sha256').update(f.readFileSync('test.bin')).digest('hex'))"
-    >> curl.exe -X PUT --data-binary "@test.bin" -H "X-Checksum-SHA256: PASTE_HASH_HERE" http://localhost:7001/pieces/aman-app/vid_1/chunk_1
-    >> curl.exe -X PUT --data-binary "@test.bin" -H "X-Checksum-SHA256: wrong" http://localhost:7001/pieces/aman-app/vid_1/chunk_2
-    
-    (((((now interrupted upload is fixed & dangerous file blocked)))))
-    >> curl -X PUT --limit-rate 2M --data-binary @test.bin http://localhost:7001/pieces/aman-app/vid_1/chunk_3
-    >> curl "http://localhost:7001/pieces/aman-app/vid_1/..%2F..%2Fsecret"
-    ((((((((range read))))))))
-    >> curl -r 0-99 http://localhost:7001/pieces/aman-app/vid_1/chunk_1 -o part.bin
-Terminal 3      >> node Test.js
+Terminal 2
+    >> cd gateway
+    >> npm run dev
 
+Terminal 3
+    >> node test.js
 
+/* Storage node offline */
+Terminal 1
+    >> Ctrl+C
+Terminal 3
+    >> node test.js
+*****************************************************************
+************************TEST 2**********************************
+Terminal 1
+    >> npm run dev
+    /* storage node open to everyone */
+    >> curl.exe -X PUT --data-binary "@test.bin" http://localhost:7001/pieces/aman-app/vid_1/chunk_9
+*****************************************************************
