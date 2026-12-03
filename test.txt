@@ -1,5 +1,5 @@
 ------------------------------------Module 2------------------------------------
-*************************TEST 1*******************************
+*************************TEST 3*******************************
 >> cd ourcloud
 Terminal 1
     >> cd storage-node
@@ -9,18 +9,8 @@ Terminal 2
     >> cd gateway
     >> npm run dev
 
+/* Gateway still public */
+/* attacker has overwritten the file and has put junk files too*/ 
 Terminal 3
     >> node test.js
-
-/* Storage node offline */
-Terminal 1
-    >> Ctrl+C
-Terminal 3
-    >> node test.js
-*****************************************************************
-************************TEST 2**********************************
-Terminal 1
-    >> npm run dev
-    /* storage node open to everyone */
-    >> curl.exe -X PUT --data-binary "@test.bin" http://localhost:7001/pieces/aman-app/vid_1/chunk_9
 *****************************************************************

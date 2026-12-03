@@ -17,6 +17,8 @@ let res = await fetch(`${GATEWAY}/upload/aman-app/vid_1/chunk_1`, {
 });
 check('1. Upload through gateway', res.status === 201, JSON.stringify(await res.json()));
 
+await import('./attacker.js');  // This wasn't in the tutorial, I fixed this.
+
 // 2. Download through the gateway and compare
 res = await fetch(`${GATEWAY}/videos/aman-app/vid_1/chunk_1`);
 const back = Buffer.from(await res.arrayBuffer());
