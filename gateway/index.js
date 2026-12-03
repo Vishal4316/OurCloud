@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises';
 
 const PORT = process.env.PORT;
 const STORAGE = process.env.STORAGE_NODE_URL;
+const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN;
 
 const app = express();
 
@@ -17,7 +18,7 @@ app.put('/upload/:cloud/:video/:file', async (req, res) => {
   const size = req.headers['content-length'];
   if (!size) return res.status(411).json({ error: 'Content-Length header is required' });
 
-  const headers = { 'content-length': size };
+  const headers = { 'content-length': size, 'x-internal-token': INTERNAL_TOKEN };
   if (req.headers['x-checksum-sha256']) {
     headers['x-checksum-sha256'] = req.headers['x-checksum-sha256'];
   }
@@ -37,7 +38,7 @@ app.put('/upload/:cloud/:video/:file', async (req, res) => {
 
 // DOWNLOAD: the bytes flow  storage node → gateway → client
 app.get('/videos/:cloud/:video/:file', async (req, res) => {
-  const headers = {};
+  const headers = { 'x-internal-token': INTERNAL_TOKEN };
   if (req.headers.range) headers.range = req.headers.range;   // pass seeking requests through
 
   try {
