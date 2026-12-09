@@ -4,6 +4,7 @@ import { Video } from '../db.js';
 import { safeEqual } from '../crypto.js';
 import { checkUploadSignature } from '../signature.js';
 import { putPiece } from '../storageClient.js';
+import { publish } from '../kafka.js';
 
 export const uploadsRouter = express.Router();
 
@@ -135,17 +136,19 @@ uploadsRouter.put('/uploads/:cloud/:publicId/chunks/:n', async (req, res) => {
   res.status(201).json({ chunk: n, status: 'received' });
 });
 
-// ---------- 3. STATUS: "what do you already have?" (used to resume) ----------
+// ---------- 3. STATUS: "what do you already have?" (resume) and, later, "is it ready?" ----------
 uploadsRouter.get('/uploads/:cloud/:publicId', async (req, res) => {
   const video = await loadUpload(req, res);
   if (!video) return;
 
   res.json({
-    status: video.status,
+    status: video.status,                       // UPLOADING → UPLOADED → PROCESSING → READY (or FAILED)
     totalChunks: video.totalChunks,
     chunkSize: video.chunkSize,
     received: video.chunks.map((c) => c.n).sort((a, b) => a - b),
-    missing: missingChunks(video),
+    missing: video.status === 'UPLOADING' ? missingChunks(video) : [],
+    renditions: (video.renditions || []).map((r) => r.name),
+    error: video.error,
   });
 });
 
@@ -160,7 +163,11 @@ uploadsRouter.post('/uploads/:cloud/:publicId/complete', async (req, res) => {
     return res.status(409).json({ error: 'Some chunks are still missing', missing });
   }
 
-  await Video.updateOne({ _id: video._id }, { status: 'UPLOADED', uploadTokenHash: null });
-  console.log(`Upload complete: ${video.cloudName}/${video.publicId} (${video.totalChunks} chunks)`);
+  await Video.updateOne({ _id: video._id }, { status: 'UPLOADED' });
+
+  // Tell the processing workers: "a new video is waiting". The Gateway doesn't wait for them.
+  await publish('video.uploaded', video.publicId, { cloudName: video.cloudName, publicId: video.publicId });
+
+  console.log(`Upload complete: ${video.cloudName}/${video.publicId} → sent to processing`);
   res.json({ status: 'UPLOADED', publicId: video.publicId });
 });

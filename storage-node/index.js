@@ -19,8 +19,7 @@ fs.mkdirSync(FILES_FOLDER, { recursive: true });
 const app = express();
 
 // Only our own services (Gateway, workers) know this token.
-// Without it, nobody can talk to the storage node directly.
-app.use((req, res, next) => {
+app.use('/pieces', (req, res, next) => {
   if (req.headers['x-internal-token'] !== process.env.INTERNAL_TOKEN) {
     return res.status(401).json({ error: 'Internal access only' });
   }
@@ -31,30 +30,33 @@ app.use((req, res, next) => {
 // This blocks tricks like "../../secret".
 const SAFE_NAME = /^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9]+)?$/;
 
+// URL:  /pieces/<cloud>/<video>/<file path>
+// e.g.  /pieces/aman-app/vid_1/chunk_0
+//       /pieces/aman-app/vid_1/hls/360p/seg0.ts   (file = ['hls', '360p', 'seg0.ts'])
 function getFilePath(req) {
   const { cloud, video, file } = req.params;
-  const allSafe = [cloud, video, file].every((name) => SAFE_NAME.test(name));
-  if (!allSafe) return null;
-  return path.join(FILES_FOLDER, cloud, video, file);
+  const parts = [cloud, video, ...file];
+  if (!parts.every((name) => SAFE_NAME.test(name))) return null;
+  return path.join(FILES_FOLDER, ...parts);
 }
 
 // SAVE a file
-app.put('/pieces/:cloud/:video/:file', async (req, res) => {
+app.put('/pieces/:cloud/:video/*file', async (req, res) => {
   const filePath = getFilePath(req);
   if (!filePath) return res.status(400).json({ error: 'Invalid name' });
 
   try {
     const result = await saveFile(req, filePath, TMP_FOLDER);
-    console.log(`Saved ${req.params.file} (${result.size} bytes)`);
+    console.log(`Saved ${req.params.file.join('/')} (${result.size} bytes)`);
     res.status(201).json({ node: NODE_ID, ...result });
   } catch (error) {
-    console.log(`Rejected ${req.params.file}: ${error.message}`);
+    console.log(`Rejected ${req.params.file.join('/')}: ${error.message}`);
     res.status(400).json({ error: error.message });
   }
 });
 
 // READ a file (Express handles Range requests for us)
-app.get('/pieces/:cloud/:video/:file', (req, res) => {
+app.get('/pieces/:cloud/:video/*file', (req, res) => {
   const filePath = getFilePath(req);
   if (!filePath) return res.status(400).json({ error: 'Invalid name' });
 
@@ -64,7 +66,7 @@ app.get('/pieces/:cloud/:video/:file', (req, res) => {
 });
 
 // DELETE a file
-app.delete('/pieces/:cloud/:video/:file', async (req, res) => {
+app.delete('/pieces/:cloud/:video/*file', async (req, res) => {
   const filePath = getFilePath(req);
   if (!filePath) return res.status(400).json({ error: 'Invalid name' });
 
