@@ -1,20 +1,21 @@
 import express from 'express';
 import { connectDb } from './db.js';
+import { connectRedis } from './cluster.js';
 import { connectKafka } from './kafka.js';
 import { accountsRouter } from './routes/accounts.js';
-import { filesRouter } from './routes/files.js';
 import { uploadsRouter } from './routes/uploads.js';
+import { playRouter } from './routes/play.js';
 import { startCleanupJob } from './cleanup.js';
 
 await connectDb();
+await connectRedis();
 await connectKafka();
 
 const app = express();
 
-// Upload routes FIRST: chunks must arrive as a raw stream,
-// before any JSON body parser (in accountsRouter) could touch them.
+// Upload routes FIRST: chunks must arrive as a raw stream, before any JSON parser.
 app.use(uploadsRouter);
-app.use(filesRouter);
+app.use(playRouter);
 app.use(accountsRouter);
 
 startCleanupJob();

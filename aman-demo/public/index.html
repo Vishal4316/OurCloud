@@ -12,6 +12,7 @@
            display: flex; align-items: center; justify-content: center; }
     .sending { background: #ffe08a; }  .done { background: #8fd19e; }  .failed { background: #f2a0a0; }
     pre { background: #f4f4f4; padding: 12px; white-space: pre-wrap; max-height: 300px; overflow: auto; }
+    #watch a { font-size: 20px; font-weight: bold; }            /* ← NEW */
   </style>
 </head>
 <body>
@@ -22,6 +23,7 @@
   <button id="resume">Resume</button>
   <progress id="progress" value="0" max="100"></progress>
   <div id="chunks"></div>
+  <p id="watch"></p>                                            <!-- ← NEW: empty until the video is READY -->
   <pre id="log">Choose a file, then click Upload.</pre>
 
   <script>
@@ -99,12 +101,18 @@
         });
         const status = await res.json();
         if (status.status !== last) { log(`Status: ${status.status}`); last = status.status; }
-        if (status.status === 'READY') return log(`Qualities: ${status.renditions.join(', ')}`);
+
+        if (status.status === 'READY') {                        // ← CHANGED
+          log(`Qualities: ${status.renditions.join(', ')}`);
+          // Put the link into the empty <p id="watch">
+          document.getElementById('watch').innerHTML =
+            `<a href="/watch.html?cloud=${upload.cloudName}&id=${upload.publicId}">▶ Watch it</a>`;
+          return;
+        }
         if (status.status === 'FAILED') return log(`Processing failed: ${status.error}`);
         await new Promise((r) => setTimeout(r, 2000));
       }
     }
-
 
     // ---------- Upload a list of chunks, PARALLEL at a time, then COMPLETE ----------
     async function uploadChunks(list) {
@@ -133,6 +141,7 @@
       const file = document.getElementById('file').files[0];
       if (!file) return alert('Choose a file first');
       document.getElementById('log').textContent = '';
+      document.getElementById('watch').innerHTML = '';          // ← NEW: remove the previous video's link
 
       // 1. Ask Aman's server for a signed START url
       log(`1. Asking Aman's server for permission (${file.size} bytes)`);

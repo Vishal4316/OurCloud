@@ -1,55 +1,117 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { once } from 'node:events';
+import { Blob } from './db.js';
+import { cluster } from './cluster.js';
+import { waitForQuorum } from '../shared/cluster.js';
+import { pickReplicaNodes, pickEcNodes } from '../shared/placement.js';
+import { buildReplicaPart, buildEcPart } from '../shared/parts.js';
+import { WRITE_QUORUM, EC_DATA, EC_PARITY } from '../shared/settings.js';
 
-// The worker is one of OUR services, so it talks to the storage node directly with the internal token.
-const STORAGE = process.env.STORAGE_NODE_URL;
-const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN;
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-function pieceUrl(cloud, video, file) {
-  const encodedFile = file.split('/').map(encodeURIComponent).join('/');   // e.g. hls/360p/seg0.ts
-  return `${STORAGE}/pieces/${encodeURIComponent(cloud)}/${encodeURIComponent(video)}/${encodedFile}`;
-}
-
-// Download chunk_0, chunk_1, ... IN ORDER into ONE local file, so FFmpeg can read it normally
-// (and jump to the header even when it sits at the end of the file).
+// ---------- Read the original: chunk_0, chunk_1 ... from ANY healthy copy, into one local file ----------
 export async function downloadOriginal(video, toPath) {
   const out = fs.createWriteStream(toPath);
   for (let n = 0; n < video.totalChunks; n++) {
-    const response = await fetch(pieceUrl(video.cloudName, video.publicId, `chunk_${n}`), {
-      headers: { 'x-internal-token': INTERNAL_TOKEN },
-    });
-    if (!response.ok) throw new Error(`Could not read chunk_${n} (status ${response.status})`);
-    await pipeline(Readable.fromWeb(response.body), out, { end: false });  // append, keep the file open
+    const blob = await Blob.findOne({ key: `${video.cloudName}/${video.publicId}/chunk_${n}` });
+    if (!blob) throw new Error(`No record of chunk_${n}`);
+
+    let data = null;
+    for (const node of blob.nodes) {
+      try {
+        const bytes = await cluster.getBuffer(node, blob.key);
+        if (sha256(bytes) === blob.sha256) { data = bytes; break; }   // verified copy
+      } catch { /* try the next copy */ }
+    }
+    if (!data) throw new Error(`No healthy copy of chunk_${n}`);
+    if (!out.write(data)) await once(out, 'drain');
   }
   out.end();
-  await new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); });
+  await once(out, 'finish');
 }
 
-// SHA-256 of a local file, read as a stream (never the whole file in memory)
-async function fileSha256(filePath) {
-  const hash = crypto.createHash('sha256');
-  for await (const piece of fs.createReadStream(filePath)) hash.update(piece);
-  return hash.digest('hex');
+// ---------- A small file (playlist, thumbnail): 3 copies, wait for 2 (Module 8) ----------
+export async function storeFile(video, path, buffer, onProblem) {
+  const key = `${video.cloudName}/${video.publicId}/${path}`;
+  const sum = sha256(buffer);
+  const targets = pickReplicaNodes(await cluster.aliveNodes());
+  const { ok, all } = await waitForQuorum(cluster.bufferToNodes(targets.map((t) => t.id), key, buffer, sum), WRITE_QUORUM);
+  if (ok.length < WRITE_QUORUM) throw new Error(`Could not store enough copies of ${path}`);
+
+  await Blob.updateOne(
+    { key },
+    { $set: { cloudName: video.cloudName, publicId: video.publicId, kind: 'file', scheme: 'replica', size: buffer.length, sha256: sum, nodes: ok } },
+    { upsert: true },
+  );
+  followUp(key, ok, targets.length, all, onProblem);
 }
 
-// Upload one local file to the storage node (with size + checksum, like every other write)
-export async function uploadFile(cloud, video, file, localPath) {
-  const { size } = await fs.promises.stat(localPath);
-  const response = await fetch(pieceUrl(cloud, video, file), {
-    method: 'PUT',
-    body: fs.createReadStream(localPath),
-    duplex: 'half',
-    headers: {
-      'content-length': String(size),
-      'x-checksum-sha256': await fileSha256(localPath),
-      'x-internal-token': INTERNAL_TOKEN,
+// ---------- A part = a group of HLS segments ----------
+// scheme "replica" (Module 8): all segments glued into one file, 3 copies
+// scheme "ec"      (Module 10): 5 data pieces + 4 parity pieces on 9 nodes
+export async function storePart(video, quality, partIndex, segments, scheme, onProblem) {
+  const key = `${video.cloudName}/${video.publicId}/hls/${quality}/part_${partIndex}`;
+  const alive = await cluster.aliveNodes();
+  const base = { cloudName: video.cloudName, publicId: video.publicId, kind: 'part' };
+
+  if (scheme === 'replica') {
+    const part = buildReplicaPart(segments);
+    const targets = pickReplicaNodes(alive);
+    const { ok, all } = await waitForQuorum(cluster.bufferToNodes(targets.map((t) => t.id), key, part.data, part.sha256), WRITE_QUORUM);
+    if (ok.length < WRITE_QUORUM) throw new Error(`Could not store enough copies of ${key}`);
+
+    await Blob.updateOne({ key }, {
+      $set: { ...base, scheme: 'replica', size: part.data.length, sha256: part.sha256, nodes: ok, segments: part.segments },
+      $unset: { pieces: 1, pieceSize: 1 },
+    }, { upsert: true });
+    followUp(key, ok, targets.length, all, onProblem);
+    return;
+  }
+
+  // Erasure coding
+  const part = buildEcPart(segments, EC_DATA, EC_PARITY);
+  const targets = pickEcNodes(alive, part.pieces.length);
+  const results = await Promise.allSettled(
+    part.pieces.map((p, i) => cluster.put(targets[i].id, `${key}/p${i}`, p.data, p.data.length, p.sha256)),
+  );
+  const stored = results.filter((r) => r.status === 'fulfilled').length;
+  if (stored < part.pieces.length - 1) {   // aim for 9, accept 8, then repair the missing one
+    throw new Error(`Only ${stored} of ${part.pieces.length} pieces of ${key} were stored`);
+  }
+
+  await Blob.updateOne({ key }, {
+    $set: {
+      ...base,
+      scheme: 'ec',
+      size: part.size,
+      pieceSize: part.pieceSize,
+      pieces: part.pieces.map((p, i) => ({
+        index: i,
+        node: results[i].status === 'fulfilled' ? targets[i].id : null,   // null = missing, repair will fix
+        sha256: p.sha256,
+      })),
+      segments: part.segments,
     },
-  });
-  if (response.status !== 201) throw new Error(`Upload of ${file} failed: ${response.status} ${await response.text()}`);
+    $unset: { nodes: 1, sha256: 1 },
+  }, { upsert: true });
+  if (stored < part.pieces.length) onProblem(key);
 }
 
-export async function deletePiece(cloud, video, file) {
-  await fetch(pieceUrl(cloud, video, file), { method: 'DELETE', headers: { 'x-internal-token': INTERNAL_TOKEN } });
+// After a replicated write: record copies that arrived late, ask for repair if any failed
+function followUp(key, ok, targetCount, all, onProblem) {
+  all.then(async (results) => {
+    const late = results.filter((r) => r.status === 'fulfilled' && !ok.includes(r.value)).map((r) => r.value);
+    if (late.length) await Blob.updateOne({ key }, { $addToSet: { nodes: { $each: late } } });
+    if (results.some((r) => r.status === 'rejected') || targetCount < 3) onProblem(key);
+  }).catch(() => {});
+}
+
+// ---------- Delete the original chunks (every copy) once the video is READY ----------
+export async function deleteChunks(video) {
+  const chunks = await Blob.find({ cloudName: video.cloudName, publicId: video.publicId, kind: 'chunk' });
+  for (const blob of chunks) {
+    for (const node of blob.nodes) await cluster.remove(node, blob.key);
+  }
+  await Blob.deleteMany({ cloudName: video.cloudName, publicId: video.publicId, kind: 'chunk' });
 }

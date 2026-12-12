@@ -2,20 +2,31 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Kafka } from 'kafkajs';
 import { connectDb, Video } from './db.js';
+import { redis } from './cluster.js';
 import { probe, planRenditions, encodeRendition, makeThumbnail } from './ffmpeg.js';
 import { measureRendition, codecsFor, buildMasterPlaylist } from './hls.js';
-import { downloadOriginal, uploadFile, deletePiece } from './storage.js';
+import { downloadOriginal, storeFile, storePart, deleteChunks } from './storage.js';
+import { SEGMENTS_PER_PART } from '../shared/settings.js';
 
 const WORK_DIR = path.resolve(process.env.WORK_DIR || './work');
 const WORKER_ID = process.env.WORKER_ID || 'worker-1';
+const PART_SCHEME = process.env.PART_SCHEME || 'ec';   // "replica" (Module 8) or "ec" (Module 10)
 const log = (msg) => console.log(`[${WORKER_ID}] ${msg}`);
+
+const kafka = new Kafka({ clientId: WORKER_ID, brokers: [process.env.KAFKA_BROKER] });
+const producer = kafka.producer();
+
+// "Please check and repair this blob" (sent when a write didn't reach every node)
+async function requestCheck(key) {
+  const first = await redis.set(`check:${key}`, '1', { NX: true, EX: 60 }).catch(() => null);
+  if (first) await producer.send({ topic: 'blob.check', messages: [{ key, value: JSON.stringify({ key }) }] }).catch(() => {});
+}
+
+const segmentNumber = (file) => Number(file.match(/\d+/)[0]);
 
 // ---------- The whole job for ONE video ----------
 async function processVideo({ cloudName, publicId }) {
-  // 1. CLAIM the job.
-  //    UPLOADED   → normal case: nobody has started it.
-  //    PROCESSING → a worker started it and crashed, so Kafka gave the job to us again. Take over.
-  //    READY      → already done (a duplicate message): skip.
+  // 1. CLAIM: UPLOADED (normal) or PROCESSING (a crashed worker's job). READY → skip.
   const video = await Video.findOneAndUpdate(
     { cloudName, publicId, status: { $in: ['UPLOADED', 'PROCESSING'] } },
     { status: 'PROCESSING', error: null },
@@ -28,25 +39,33 @@ async function processVideo({ cloudName, publicId }) {
   await fs.mkdir(workDir, { recursive: true });
 
   try {
-    // 2. Bring the original to this machine as one file
+    // 2. Download the original (from any healthy copy of each chunk)
     const original = path.join(workDir, 'original');
     log(`${publicId}: downloading ${video.totalChunks} chunks`);
     await downloadOriginal(video, original);
 
-    // 3. Look inside it, and make a plan
+    // 3. Probe + plan
     const source = await probe(original);
     const plan = planRenditions(source);
     log(`${publicId}: ${source.width}x${source.height}, ${source.duration.toFixed(1)} s → ${plan.map((q) => q.name).join(', ')}`);
 
-    // 4. Encode + segment each quality, then measure the real result
+    // 4. Encode each quality, then store its segments as PARTS
     const renditions = [];
     for (const quality of plan) {
       const dir = path.join(workDir, 'hls', quality.name);
       await fs.mkdir(dir, { recursive: true });
-      const started = Date.now();
       await encodeRendition(original, dir, quality, source);
-
       const measured = await measureRendition(dir);
+
+      const files = (await fs.readdir(dir)).filter((f) => f.endsWith('.ts'))
+        .sort((a, b) => segmentNumber(a) - segmentNumber(b));             // seg0, seg1, ... seg10 (not seg1, seg10)
+      for (let start = 0; start < files.length; start += SEGMENTS_PER_PART) {
+        const group = files.slice(start, start + SEGMENTS_PER_PART);
+        const segments = await Promise.all(group.map(async (name) => ({ name, data: await fs.readFile(path.join(dir, name)) })));
+        await storePart(video, quality.name, start / SEGMENTS_PER_PART, segments, PART_SCHEME, requestCheck);
+      }
+      await storeFile(video, `hls/${quality.name}/index.m3u8`, await fs.readFile(path.join(dir, 'index.m3u8')), requestCheck);
+
       renditions.push({
         name: quality.name,
         width: Math.round((source.width * quality.height) / source.height / 2) * 2,
@@ -54,25 +73,15 @@ async function processVideo({ cloudName, publicId }) {
         codecs: await codecsFor(dir, source.hasAudio),
         ...measured,
       });
-      log(`${publicId}: ${quality.name} done in ${((Date.now() - started) / 1000).toFixed(1)} s, ${measured.segments} segments`);
+      log(`${publicId}: ${quality.name} stored (${measured.segments} segments, ${PART_SCHEME})`);
     }
 
-    // 5. Thumbnail + master playlist
+    // 5. Thumbnail, then the master playlist LAST
     await makeThumbnail(original, path.join(workDir, 'thumb.jpg'), source);
-    await fs.writeFile(path.join(workDir, 'hls', 'master.m3u8'), buildMasterPlaylist(renditions));
+    await storeFile(video, 'thumb.jpg', await fs.readFile(path.join(workDir, 'thumb.jpg')), requestCheck);
+    await storeFile(video, 'hls/master.m3u8', Buffer.from(buildMasterPlaylist(renditions)), requestCheck);
 
-    // 6. Upload in a SAFE ORDER: segments → quality playlists → thumbnail → master LAST
-    for (const r of renditions) {
-      const dir = path.join(workDir, 'hls', r.name);
-      const segments = (await fs.readdir(dir)).filter((f) => f.endsWith('.ts'));
-      for (const seg of segments) await uploadFile(cloudName, publicId, `hls/${r.name}/${seg}`, path.join(dir, seg));
-      await uploadFile(cloudName, publicId, `hls/${r.name}/index.m3u8`, path.join(dir, 'index.m3u8'));
-    }
-    await uploadFile(cloudName, publicId, 'thumb.jpg', path.join(workDir, 'thumb.jpg'));
-    await uploadFile(cloudName, publicId, 'hls/master.m3u8', path.join(workDir, 'hls', 'master.m3u8'));
-
-    // 7. Only now is the video READY. "status: PROCESSING" in the filter means:
-    //    if another worker already finished it, we don't touch it.
+    // 6. READY (only if no other worker finished it first)
     const result = await Video.updateOne(
       { _id: video._id, status: 'PROCESSING' },
       { status: 'READY', source, renditions, readyAt: new Date() },
@@ -80,32 +89,29 @@ async function processVideo({ cloudName, publicId }) {
     if (result.modifiedCount === 0) return log(`${publicId}: another worker already finished it`);
     log(`${publicId}: READY`);
 
-    // 8. Our decision: delete the original chunks once the video is READY
-    for (let n = 0; n < video.totalChunks; n++) await deletePiece(cloudName, publicId, `chunk_${n}`);
+    // 7. Delete the original chunks, on every node
+    await deleteChunks(video);
   } catch (error) {
     log(`${publicId}: FAILED: ${error.message}`);
-    // Never turn a READY video into FAILED (another worker may have finished it meanwhile)
     await Video.updateOne({ _id: video._id, status: 'PROCESSING' }, { status: 'FAILED', error: error.message });
   } finally {
-    await fs.rm(workDir, { recursive: true, force: true });   // clean the worker's local disk
+    await fs.rm(workDir, { recursive: true, force: true });
   }
 }
 
-// ---------- Kafka: wait for "video.uploaded" messages ----------
+// ---------- Start ----------
 await connectDb();
+await redis.connect();
+await producer.connect();
 
-const kafka = new Kafka({ clientId: WORKER_ID, brokers: [process.env.KAFKA_BROKER] });
 const consumer = kafka.consumer({ groupId: 'processing-workers', sessionTimeout: 60000 });
-
 await consumer.connect();
 await consumer.subscribe({ topic: 'video.uploaded', fromBeginning: true });
-log('waiting for videos...');
+log(`waiting for videos... (parts stored as: ${PART_SCHEME})`);
 
 await consumer.run({
   eachMessage: async ({ message, heartbeat }) => {
     const job = JSON.parse(message.value.toString());
-    // Encoding can take minutes: keep telling Kafka "I'm still alive",
-    // otherwise it thinks this worker died and gives the job to another one.
     const keepAlive = setInterval(() => heartbeat().catch(() => {}), 5000);
     try {
       await processVideo(job);

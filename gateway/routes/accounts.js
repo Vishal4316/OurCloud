@@ -1,5 +1,5 @@
 import express from 'express';
-import { Account, ApiKey } from '../db.js';
+import { Account, ApiKey, Video } from '../db.js';
 import { hashPassword, verifyPassword, encrypt, newApiKey, newApiSecret } from '../crypto.js';
 import { createLoginToken, requireLogin } from '../session.js';
 
@@ -89,4 +89,22 @@ accountsRouter.delete('/keys/:apiKey', requireLogin, async (req, res) => {
   );
   if (result.matchedCount === 0) return res.status(404).json({ error: 'Key not found' });
   res.json({ revoked: req.params.apiKey });
+});
+
+// ---------- Videos: list MY videos (for the dashboard) ----------
+accountsRouter.get('/videos', requireLogin, async (req, res) => {
+  const videos = await Video.find({ cloudName: req.cloudName })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .lean();
+
+  res.json(videos.map((v) => ({
+    publicId: v.publicId,
+    status: v.status,
+    size: v.totalSize,
+    duration: v.source?.duration,
+    qualities: (v.renditions || []).map((r) => r.name),
+    error: v.error,
+    createdAt: v.createdAt,
+  })));
 });

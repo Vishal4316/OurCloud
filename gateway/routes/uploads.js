@@ -1,10 +1,13 @@
 import express from 'express';
 import crypto from 'node:crypto';
-import { Video } from '../db.js';
+import { Video, Blob } from '../db.js';
 import { safeEqual } from '../crypto.js';
 import { checkUploadSignature } from '../signature.js';
-import { putPiece } from '../storageClient.js';
-import { publish } from '../kafka.js';
+import { cluster } from '../cluster.js';
+import { publish, requestCheck } from '../kafka.js';
+import { waitForQuorum } from '../../shared/cluster.js';
+import { pickReplicaNodes } from '../../shared/placement.js';
+import { WRITE_QUORUM } from '../../shared/settings.js';
 
 export const uploadsRouter = express.Router();
 
@@ -65,15 +68,13 @@ uploadsRouter.post('/uploads/start', express.json(), async (req, res) => {
   const totalChunks = Math.ceil(totalSize / CHUNK_SIZE);
 
   try {
-    // The unique index on (cloudName, publicId) makes this the "claim":
-    // only the FIRST start for this public_id can succeed.
     await Video.create({
       cloudName: req.query.cloud,
       publicId: req.query.public_id,
       totalSize,
       chunkSize: CHUNK_SIZE,
       totalChunks,
-      uploadTokenHash: sha256(uploadToken),   // store only a hash of the token
+      uploadTokenHash: sha256(uploadToken),
       lastActivityAt: new Date(),
     });
   } catch (error) {
@@ -81,7 +82,6 @@ uploadsRouter.post('/uploads/start', express.json(), async (req, res) => {
     throw error;
   }
 
-  // The token goes ONLY to the Browser that started the upload. It's never in a URL.
   res.status(201).json({
     cloudName: req.query.cloud,
     publicId: req.query.public_id,
@@ -118,20 +118,44 @@ uploadsRouter.put('/uploads/:cloud/:publicId/chunks/:n', async (req, res) => {
     return res.status(409).json({ error: `Chunk ${n} was already received with different content` });
   }
 
-  // Stream the chunk to the storage node (it checks size + checksum, then fsync + rename)
-  let result;
-  try {
-    result = await putPiece(video.cloudName, video.publicId, `chunk_${n}`, req, size, checksum);
-  } catch {
-    return res.status(502).json({ error: 'Storage node is not reachable' });
+  // Module 8: choose 3 nodes, one in each zone (power of two choices inside each zone)
+  const targets = pickReplicaNodes(await cluster.aliveNodes());
+  if (targets.length < WRITE_QUORUM) {
+    return res.status(503).json({ error: 'Not enough storage nodes are alive' });
   }
-  if (result.status !== 201) return res.status(result.status).json(result.body);
 
-  // Record it, only if no parallel request recorded the same chunk first
+  // Stream the SAME bytes to all of them at once, and reply after 2 of 3 confirm (write quorum)
+  const key = `${video.cloudName}/${video.publicId}/chunk_${n}`;
+  const writes = cluster.streamToNodes(targets.map((t) => t.id), key, req, size, checksum);
+  const { ok, errors, all } = await waitForQuorum(writes, WRITE_QUORUM);
+
+  if (ok.length < WRITE_QUORUM) {
+    const rejected = errors.find((e) => e.status === 400);   // a node said: wrong size or checksum
+    return res.status(rejected ? 400 : 502).json({ error: rejected ? rejected.message : 'Could not store enough copies' });
+  }
+
+  // Record WHERE the chunk really landed (only nodes that confirmed)
+  await Blob.updateOne(
+    { key },
+    {
+      $setOnInsert: { cloudName: video.cloudName, publicId: video.publicId, kind: 'chunk', scheme: 'replica', size, sha256: checksum },
+      $addToSet: { nodes: { $each: ok } },
+    },
+    { upsert: true },
+  );
+
+  // Record that this chunk arrived, only if no parallel request recorded it first
   await Video.updateOne(
     { _id: video._id, 'chunks.n': { $ne: n } },
     { $push: { chunks: { n, size, sha256: checksum } }, $set: { lastActivityAt: new Date() } },
   );
+
+  // The slowest copy finishes (or fails) AFTER we replied. Record it, or ask for a repair.
+  all.then(async (results) => {
+    const late = results.filter((r) => r.status === 'fulfilled' && !ok.includes(r.value)).map((r) => r.value);
+    if (late.length) await Blob.updateOne({ key }, { $addToSet: { nodes: { $each: late } } });
+    if (results.some((r) => r.status === 'rejected') || targets.length < 3) await requestCheck(key);
+  }).catch(() => {});
 
   res.status(201).json({ chunk: n, status: 'received' });
 });
@@ -142,7 +166,7 @@ uploadsRouter.get('/uploads/:cloud/:publicId', async (req, res) => {
   if (!video) return;
 
   res.json({
-    status: video.status,                       // UPLOADING → UPLOADED → PROCESSING → READY (or FAILED)
+    status: video.status,
     totalChunks: video.totalChunks,
     chunkSize: video.chunkSize,
     received: video.chunks.map((c) => c.n).sort((a, b) => a - b),
@@ -164,8 +188,6 @@ uploadsRouter.post('/uploads/:cloud/:publicId/complete', async (req, res) => {
   }
 
   await Video.updateOne({ _id: video._id }, { status: 'UPLOADED' });
-
-  // Tell the processing workers: "a new video is waiting". The Gateway doesn't wait for them.
   await publish('video.uploaded', video.publicId, { cloudName: video.cloudName, publicId: video.publicId });
 
   console.log(`Upload complete: ${video.cloudName}/${video.publicId} → sent to processing`);
